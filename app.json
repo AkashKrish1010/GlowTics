@@ -8,6 +8,8 @@
     "scheme": "glowticsmobile",
     "userInterfaceStyle": "automatic",
     "splash": {
+      "image": "./assets/images/logo-glow.png",
+      "resizeMode": "contain",
       "backgroundColor": "#0F1219"
     },
     "android": {
@@ -30,7 +32,10 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#0F1219"
+          "backgroundColor": "#0F1219",
+          "image": "./assets/images/logo-glow.png",
+          "imageWidth": 200,
+          "resizeMode": "contain"
         }
       ]
     ],
