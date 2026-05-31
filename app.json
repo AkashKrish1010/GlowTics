@@ -11,11 +11,15 @@
       "backgroundColor": "#0F1219"
     },
     "android": {
+      "package": "com.akashkrish10.glowtics",
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundColor": "#0F1219"
       }
+    },
+    "ios": {
+      "bundleIdentifier": "com.akashkrish10.glowtics"
     },
     "web": {
       "output": "static",
