@@ -1,6 +1,8 @@
 const express = require("express");
 const cors = require("cors");
 const bodyParser = require("body-parser");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
 require("dotenv").config();
 
 const app = express();
@@ -12,10 +14,37 @@ if (!GEMINI_API_KEY) {
   process.exit(1);
 }
 
-// Enable CORS and increase body limit to support base64 images
+// ─── SECURITY MIDDLEWARE ─────────────────────────────────────────────────────
+
+// 1. Security headers (OWASP best practices)
+app.use(helmet());
+
+// 2. Allow all origins for CORS to support local/mobile app testing
 app.use(cors());
-app.use(bodyParser.json({ limit: "50mb" }));
-app.use(bodyParser.urlencoded({ limit: "50mb", extended: true }));
+
+// 3. Default body limit — small for all non-media routes
+app.use(bodyParser.json({ limit: "2mb" }));
+app.use(bodyParser.urlencoded({ limit: "2mb", extended: true }));
+
+// 4. Rate limiters
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please try again later." },
+});
+
+const aiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "AI request limit reached. Please slow down." },
+});
+
+// 5. Large body parser scoped only for authenticated AI image upload route
+const largeBodyParser = bodyParser.json({ limit: "15mb" });
 
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${GEMINI_API_KEY}`;
 
@@ -24,7 +53,17 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
 const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/glowtics";
-const JWT_SECRET = process.env.JWT_SECRET || "glowtics_super_secret_key_999";
+const JWT_SECRET = process.env.JWT_SECRET;
+
+if (!JWT_SECRET) {
+  console.error("FATAL ERROR: JWT_SECRET is not defined in the environment.");
+  process.exit(1);
+}
+
+// Simple in-memory token blacklist for logout/revocation.
+// In production, this should reside in Redis or a DB with TTL.
+const tokenBlacklist = new Set();
+
 
 mongoose.connect(MONGODB_URI)
   .then(() => console.log("[MongoDB] Connected successfully"))
@@ -47,6 +86,10 @@ function verifyToken(req, res, next) {
   const token = authHeader.split(" ")[1];
   if (!token) return res.status(401).json({ error: "Access Denied. Malformed token." });
 
+  if (tokenBlacklist.has(token)) {
+    return res.status(401).json({ error: "Access Denied. Token has been revoked/logged out." });
+  }
+
   try {
     const verified = jwt.verify(token, JWT_SECRET);
     req.user = verified;
@@ -64,9 +107,25 @@ app.post("/api/auth/register", async (req, res) => {
     return res.status(400).json({ error: "Name, email, and password are required." });
   }
 
+  // Input Validation
+  const trimmedName = name.trim();
+  const trimmedEmail = email.toLowerCase().trim();
+  
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(trimmedEmail)) {
+    return res.status(400).json({ error: "Invalid email format." });
+  }
+
+  if (password.length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+
+  if (trimmedName.length < 2 || trimmedName.length > 50) {
+    return res.status(400).json({ error: "Name must be between 2 and 50 characters." });
+  }
+
   try {
-    const emailLower = email.toLowerCase().trim();
-    const existingUser = await User.findOne({ email: emailLower });
+    const existingUser = await User.findOne({ email: trimmedEmail });
     if (existingUser) {
       return res.status(400).json({ error: "A user with this email already exists." });
     }
@@ -75,12 +134,12 @@ app.post("/api/auth/register", async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     const newUser = new User({
-      name: name.trim(),
-      email: emailLower,
+      name: trimmedName,
+      email: trimmedEmail,
       password: hashedPassword,
       appData: {
         user: {
-          name: name.trim(),
+          name: trimmedName,
           memberSince: new Date().toLocaleDateString("en-US", { month: "long", year: "numeric" }),
           streak: 0
         },
@@ -98,7 +157,7 @@ app.post("/api/auth/register", async (req, res) => {
 
     await newUser.save();
 
-    const token = jwt.sign({ id: newUser._id, email: newUser.email }, JWT_SECRET, { expiresIn: "30d" });
+    const token = jwt.sign({ id: newUser._id, email: newUser.email }, JWT_SECRET, { expiresIn: "24h" });
 
     res.status(201).json({
       token,
@@ -106,7 +165,8 @@ app.post("/api/auth/register", async (req, res) => {
       appData: newUser.appData
     });
   } catch (err) {
-    console.error("Registration Error:", err);
+    // Log sanitized error without user inputs
+    console.error("Registration Error occurred during user creation.");
     res.status(500).json({ error: "Registration failed due to a server error." });
   }
 });
@@ -129,7 +189,7 @@ app.post("/api/auth/login", async (req, res) => {
       return res.status(400).json({ error: "Invalid email or password." });
     }
 
-    const token = jwt.sign({ id: user._id, email: user.email }, JWT_SECRET, { expiresIn: "30d" });
+    const token = jwt.sign({ id: user._id, email: user.email }, JWT_SECRET, { expiresIn: "24h" });
 
     res.json({
       token,
@@ -137,9 +197,20 @@ app.post("/api/auth/login", async (req, res) => {
       appData: user.appData
     });
   } catch (err) {
-    console.error("Login Error:", err);
+    console.error("Login Error occurred during authentication check.");
     res.status(500).json({ error: "Login failed due to a server error." });
   }
+});
+
+app.post("/api/auth/logout", verifyToken, (req, res) => {
+  const authHeader = req.headers["authorization"];
+  if (authHeader) {
+    const token = authHeader.split(" ")[1];
+    if (token) {
+      tokenBlacklist.add(token);
+    }
+  }
+  res.json({ success: true, message: "Logged out successfully." });
 });
 
 app.put("/api/auth/sync", verifyToken, async (req, res) => {
@@ -154,13 +225,37 @@ app.put("/api/auth/sync", verifyToken, async (req, res) => {
       return res.status(404).json({ error: "User not found." });
     }
 
-    user.appData = appData;
+    // Mass Assignment & Input Whitelisting Protection:
+    // Only accept expected structured subkeys of appData to prevent NoSQL manipulation or DB bloating
+    const safeData = {};
+    const allowedKeys = [
+      "user", "analysisResults", "nutritionLog", "nutritionInsights", 
+      "reports", "products", "dailyLog", "activity", "achievements", "logDays"
+    ];
+
+    for (const key of allowedKeys) {
+      if (appData[key] !== undefined) {
+        // Simple type checks for properties
+        if (key === "user" && typeof appData[key] === "object") safeData.user = appData.user;
+        else if (key === "analysisResults" && typeof appData[key] === "object") safeData.analysisResults = appData.analysisResults;
+        else if (key === "nutritionLog" && typeof appData[key] === "object") safeData.nutritionLog = appData.nutritionLog;
+        else if (key === "nutritionInsights") safeData.nutritionInsights = appData.nutritionInsights;
+        else if (key === "reports" && typeof appData[key] === "object") safeData.reports = appData.reports;
+        else if (key === "products" && Array.isArray(appData[key])) safeData.products = appData.products;
+        else if (key === "dailyLog" && typeof appData[key] === "object") safeData.dailyLog = appData.dailyLog;
+        else if (key === "activity" && Array.isArray(appData[key])) safeData.activity = appData.activity;
+        else if (key === "achievements" && Array.isArray(appData[key])) safeData.achievements = appData.achievements;
+        else if (key === "logDays" && Array.isArray(appData[key])) safeData.logDays = appData.logDays;
+      }
+    }
+
+    user.appData = safeData;
     user.markModified("appData");
     await user.save();
 
     res.json({ success: true, message: "Application state synced successfully." });
   } catch (err) {
-    console.error("Sync Error:", err);
+    console.error("Sync Error occurred during DB save.");
     res.status(500).json({ error: "Failed to sync application state." });
   }
 });
@@ -177,7 +272,7 @@ app.get("/api/auth/profile", verifyToken, async (req, res) => {
       appData: user.appData
     });
   } catch (err) {
-    console.error("Profile Fetch Error:", err);
+    console.error("Profile Fetch Error occurred.");
     res.status(500).json({ error: "Failed to retrieve user profile." });
   }
 });
@@ -251,14 +346,31 @@ async function callGemini(systemPrompt, userText, images = []) {
   }
 }
 
-app.post("/api/analyze", async (req, res) => {
+// Helper: Sanitize user-supplied strings before embedding in AI prompts (prompt injection prevention)
+function sanitizeForPrompt(value) {
+  if (typeof value !== "string") return String(value ?? "");
+  // Strip characters commonly used for prompt injection
+  return value.replace(/[`\\"'<>{}]/g, "").slice(0, 500).trim();
+}
+
+// Apply auth + rate limit + large body parser to the AI analysis route
+app.post("/api/analyze", verifyToken, aiLimiter, largeBodyParser, async (req, res) => {
   const { analysisType, diagnosticAnswers, dailyLog, image, bloodTarget, previousScores } = req.body;
 
   try {
     let jsonResult;
     if (analysisType === "skin" || analysisType === "hair") {
       const systemPrompt = ANALYSIS_SYSTEM;
-      const userText = `Analysis Target: ${analysisType.toUpperCase()}\nUser diagnostic answers: ${JSON.stringify(diagnosticAnswers)}\nSleep: ${dailyLog?.sleep}h, Stress: ${dailyLog?.stress}/5, Water: ${dailyLog?.water} glasses\nSkincare/Haircare products: ${dailyLog?.productsUsed?.join(", ") || "None"}\n${previousScores ? `Previous Scores Context (Last Scan): Glow Score: ${previousScores.glowScore}, Skin Score: ${previousScores.skinScore}, Hair Score: ${previousScores.hairScore}, Nutrition Score: ${previousScores.nutritionScore}. Use this context to track progress and adjust the new scores dynamically. Highlight in dailySummary and rootCause if their scores improved, declined, or stayed stable, and provide tailored advice.` : "This is their first scan. Establish a baseline score."}\nReturn the required JSON only.`;
+
+      // Sanitize all user-controlled fields before embedding in prompt
+      const sanitizedAnswers = Array.isArray(diagnosticAnswers)
+        ? diagnosticAnswers.map(sanitizeForPrompt)
+        : [];
+      const sanitizedProducts = Array.isArray(dailyLog?.productsUsed)
+        ? dailyLog.productsUsed.map(sanitizeForPrompt).join(", ")
+        : "None";
+
+      const userText = `Analysis Target: ${analysisType.toUpperCase()}\nUser diagnostic answers: ${JSON.stringify(sanitizedAnswers)}\nSleep: ${Number(dailyLog?.sleep) || 0}h, Stress: ${Number(dailyLog?.stress) || 0}/5, Water: ${Number(dailyLog?.water) || 0} glasses\nSkincare/Haircare products: ${sanitizedProducts}\n${previousScores ? `Previous Scores Context (Last Scan): Glow Score: ${Number(previousScores.glowScore) || 0}, Skin Score: ${Number(previousScores.skinScore) || 0}, Hair Score: ${Number(previousScores.hairScore) || 0}, Nutrition Score: ${Number(previousScores.nutritionScore) || 0}. Use this context to track progress and adjust the new scores dynamically.` : "This is their first scan. Establish a baseline score."}\nReturn the required JSON only.`;
       const images = [image].filter(Boolean);
 
       jsonResult = await callGemini(systemPrompt, userText, images);
@@ -270,7 +382,8 @@ app.post("/api/analyze", async (req, res) => {
       }
     } else if (analysisType === "blood") {
       const systemPrompt = BLOOD_REPORT_SYSTEM;
-      const userText = `Analysis Target: BLOOD REPORT ANALYSIS (Focusing on ${bloodTarget?.toUpperCase() || "SKIN"} health and nutrition insights)\nSleep: ${dailyLog?.sleep}h, Stress: ${dailyLog?.stress}/5, Water: ${dailyLog?.water} glasses\n${previousScores ? `Previous Scores Context (Last Scan): Glow Score: ${previousScores.glowScore}, Skin Score: ${previousScores.skinScore}, Hair Score: ${previousScores.hairScore}, Nutrition Score: ${previousScores.nutritionScore}. Use this context to track progress and adjust the new scores dynamically.` : "This is their first scan. Establish a baseline score."}\nReturn the required JSON only.`;
+      const sanitizedTarget = sanitizeForPrompt(bloodTarget || "SKIN");
+      const userText = `Analysis Target: BLOOD REPORT ANALYSIS (Focusing on ${sanitizedTarget.toUpperCase()} health and nutrition insights)\nSleep: ${Number(dailyLog?.sleep) || 0}h, Stress: ${Number(dailyLog?.stress) || 0}/5, Water: ${Number(dailyLog?.water) || 0} glasses\n${previousScores ? `Previous Scores Context (Last Scan): Glow Score: ${Number(previousScores.glowScore) || 0}, Skin Score: ${Number(previousScores.skinScore) || 0}, Hair Score: ${Number(previousScores.hairScore) || 0}, Nutrition Score: ${Number(previousScores.nutritionScore) || 0}. Use this context to track progress and adjust the new scores dynamically.` : "This is their first scan. Establish a baseline score."}\nReturn the required JSON only.`;
       const files = [image].filter(Boolean);
 
       jsonResult = await callGemini(systemPrompt, userText, files);
@@ -281,17 +394,17 @@ app.post("/api/analyze", async (req, res) => {
         });
       }
     } else {
-      return res.status(400).json({ error: "Invalid analysisType" });
+      return res.status(400).json({ error: "Invalid analysisType." });
     }
 
     res.json(jsonResult);
   } catch (error) {
-    console.error("Analysis Endpoint Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error during analysis." });
+    console.error("Analysis Endpoint Error occurred.");
+    res.status(500).json({ error: "An internal error occurred during analysis. Please try again." });
   }
 });
 
-app.post("/api/nutrition-insights", async (req, res) => {
+app.post("/api/nutrition-insights", verifyToken, aiLimiter, async (req, res) => {
   const { nutritionLog } = req.body;
 
   try {
@@ -299,8 +412,8 @@ app.post("/api/nutrition-insights", async (req, res) => {
     const jsonResult = await callGemini(NUTRITION_SYSTEM, userText);
     res.json(jsonResult);
   } catch (error) {
-    console.error("Nutrition Insights Endpoint Error:", error);
-    res.status(500).json({ error: error.message || "Internal server error during nutrition analysis." });
+    console.error("Nutrition Insights Endpoint Error occurred.");
+    res.status(500).json({ error: "An internal error occurred during nutrition analysis. Please try again." });
   }
 });
 
@@ -308,6 +421,12 @@ app.get("/health", (req, res) => {
   res.json({ status: "ok", message: "Glowtics AI Backend is running." });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[Glowtics Server] Listening on port ${PORT}`);
+// Apply auth rate limiter to auth endpoints
+app.use("/api/auth/register", authLimiter);
+app.use("/api/auth/login", authLimiter);
+
+// Bind to 127.0.0.1 by default (local only). In production, use a reverse proxy.
+const HOST = process.env.HOST || "127.0.0.1";
+app.listen(PORT, HOST, () => {
+  console.log(`[Glowtics Server] Listening on ${HOST}:${PORT}`);
 });
